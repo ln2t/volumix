@@ -50,11 +50,19 @@ OUTPUT_DIR/
     desc-volumix_provenance.json
 ```
 
-The table has `participant_id`, `session` (`ses-...`, or `n/a` if the
-FreeSurfer directory contains no session), participant metadata columns, and
-one column per statistic. Missing values are `n/a`. Names beginning `fs__`
-identify the source filename, record type, structure and field, with
-percent-encoding to preserve unambiguous component boundaries. The JSON
+The table has `participant_id`, participant metadata columns, and one column
+per statistic. A generated `session` column is included if any BIDS subject
+has a `ses-*` directory or any FreeSurfer subject directory encodes a session,
+even if that subject was not selected. Its value is `ses-...`, or `n/a` if
+the FreeSurfer directory contains no session; it is not inferred from BIDS
+directories. If neither source contains sessions, the generated column is
+omitted. A participant metadata column named `session` is preserved when no
+generated session column is needed, and otherwise causes a conflict error.
+Missing values are `n/a`. Names beginning `fs__` identify the source filename,
+record type, structure and field; single internal underscores remain readable
+while ambiguous separators and special characters are percent-encoded. For
+example, `fs__aseg.stats__roi__CC_Mid_Posterior__normMax`. These names differ
+from older Volumix outputs that encoded every underscore. The JSON
 sidecar describes individual columns and carries available source units and
 participant data-dictionary entries. The provenance file records input paths,
 source files, unsupported formats and available FreeSurfer build stamps.
@@ -67,7 +75,10 @@ counts, rather than recalculating them. `Index` and `SegId` are identifiers,
 not measurement columns. Files with other table formats are explicitly warned
 about and listed in provenance; supported `# Measure` records in such files
 are still included. A file with malformed values or conflicting definitions
-causes an error. Images, vertex/voxel-level maps, and nonstandard statistic
+causes an error. FreeSurfer NaN values (including signed NaNs) are written as
+`n/a`, with warnings and the original values and columns recorded in
+`NaNMeasurements` in the provenance file. These are missing measurements,
+not zeros. Infinity remains an error. Images, vertex/voxel-level maps, and nonstandard statistic
 formats are not aggregated; this is not a guarantee of collecting every
 possible FreeSurfer output. Inspect the warnings and provenance before analysis.
 

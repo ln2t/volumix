@@ -64,7 +64,7 @@ class GroupTests(unittest.TestCase):
                          [("sub-001", "ses-02"), ("sub-001", "ses-01"), ("sub-002", "n/a")])
         self.assertEqual([r["age"] for r in rows], ["42", "42", "n/a"])
         self.assertEqual(rows[0]["fs__aseg.stats__measure__BrainSegVol"], "1200.5")
-        self.assertEqual(rows[0]["fs__aseg.stats__roi__Left-Thalamus__Volume%5Fmm3"], "123.4")
+        self.assertEqual(rows[0]["fs__aseg.stats__roi__Left-Thalamus__Volume_mm3"], "123.4")
         self.assertEqual(rows[0]["fs__lh.aparc.stats__roi__bankssts__ThickAvg"], "2.4")
         sidecar = json.loads((self.output / "group/desc-volumix_summary.json").read_text())
         self.assertEqual(sidecar["age"]["Units"], "years")
@@ -91,7 +91,36 @@ class GroupTests(unittest.TestCase):
             self.run_group()
 
     def test_non_numeric_fails_without_outputs(self):
-        self.subject("sub-01", ASEG.replace("123.4", "nan"))
+        self.subject("sub-01", ASEG.replace("123.4", "not-a-number"))
+        with self.assertRaisesRegex(ValueError, "non-numeric"):
+            self.run_group()
+        self.assertFalse(self.output.exists())
+
+    def test_nan_values_are_missing_and_auditable(self):
+        stats = self.subject("sub-01", ASEG.replace("1200.5", "NaN").replace("123.4", "-nan"))
+        (stats / "lh.w-g.pct.stats").write_text(
+            "# ColHeaders StructName SNR\ncortex -nan\n")
+        with self.assertLogs("volumix", level="WARNING") as logs:
+            self.run_group()
+        self.assertTrue(any("converted 2 NaN measurements" in line for line in logs.output))
+        self.assertTrue(any("lh.w-g.pct.stats" in line for line in logs.output))
+        row = self.table()[0]
+        self.assertEqual(row["fs__aseg.stats__measure__BrainSegVol"], "n/a")
+        self.assertEqual(row["fs__aseg.stats__roi__Left-Thalamus__Volume_mm3"], "n/a")
+        self.assertEqual(row["fs__lh.w-g.pct.stats__roi__cortex__SNR"], "n/a")
+        self.assertEqual(row["fs__aseg.stats__roi__Right-Thalamus__Volume_mm3"], "125.0")
+        provenance = json.loads((self.output / "group/desc-volumix_provenance.json").read_text())
+        self.assertEqual(provenance["NaNMeasurements"], [
+            {"SourceFile": "sub-01/stats/aseg.stats",
+             "Column": "fs__aseg.stats__measure__BrainSegVol", "OriginalValue": "NaN"},
+            {"SourceFile": "sub-01/stats/aseg.stats",
+             "Column": "fs__aseg.stats__roi__Left-Thalamus__Volume_mm3", "OriginalValue": "-nan"},
+            {"SourceFile": "sub-01/stats/lh.w-g.pct.stats",
+             "Column": "fs__lh.w-g.pct.stats__roi__cortex__SNR", "OriginalValue": "-nan"},
+        ])
+
+    def test_infinity_is_rejected(self):
+        self.subject("sub-01", ASEG.replace("123.4", "-inf"))
         with self.assertRaisesRegex(ValueError, "non-finite"):
             self.run_group()
         self.assertFalse(self.output.exists())
@@ -143,8 +172,54 @@ class GroupTests(unittest.TestCase):
         self.assertEqual(path.read_text(), "existing data\n")
 
     def test_column_components_are_unambiguous(self):
-        self.assertEqual(volumix_group._encoded("a_b"), "a%5Fb")
-        self.assertNotEqual(volumix_group._encoded("a_b"), volumix_group._encoded("a%5Fb"))
+        self.assertEqual(volumix_group._encoded("CC_Mid_Posterior"), "CC_Mid_Posterior")
+        self.assertEqual(volumix_group._encoded("a__b"), "a%5F%5Fb")
+        self.assertEqual(volumix_group._encoded("_a_"), "%5Fa%5F")
+        self.assertNotEqual(volumix_group._encoded("a__b"), volumix_group._encoded("a%5F%5Fb"))
+
+    def test_readable_names_are_consistent_in_table_sidecar_and_provenance(self):
+        stats = self.subject("sub-01")
+        (stats / "aseg.stats").write_text(
+            "# ColHeaders StructName normMax\nCC_Mid_Posterior -nan\n")
+        with self.assertLogs("volumix", level="WARNING"):
+            self.run_group()
+        name = "fs__aseg.stats__roi__CC_Mid_Posterior__normMax"
+        self.assertEqual(self.table()[0][name], "n/a")
+        sidecar = json.loads((self.output / "group/desc-volumix_summary.json").read_text())
+        self.assertEqual(sidecar[name]["FreeSurferStructure"], "CC_Mid_Posterior")
+        provenance = json.loads((self.output / "group/desc-volumix_provenance.json").read_text())
+        self.assertEqual(provenance["NaNMeasurements"][0]["Column"], name)
+
+    def test_no_session_column_without_sessions(self):
+        self.subject("sub-01")
+        self.run_group()
+        self.assertNotIn("session", self.table()[0])
+        sidecar = json.loads((self.output / "group/desc-volumix_summary.json").read_text())
+        self.assertNotIn("session", sidecar)
+
+    def test_bids_sessions_keep_column_when_freesurfer_session_is_unknown(self):
+        self.subject("sub-01")
+        (self.bids / "sub-01" / "ses-01").mkdir(parents=True)
+        self.run_group()
+        self.assertEqual(self.table()[0]["session"], "n/a")
+
+    def test_unselected_freesurfer_session_keeps_column(self):
+        self.subject("sub-01")
+        self.subject("sub-02_ses-01")
+        self.run_group(labels=["01"])
+        self.assertEqual(self.table()[0]["session"], "n/a")
+
+    def test_participant_session_column_is_preserved_if_no_sessions(self):
+        self.subject("sub-01")
+        (self.bids / "participants.tsv").write_text("participant_id\tsession\nsub-01\tbaseline\n")
+        self.run_group()
+        self.assertEqual(self.table()[0]["session"], "baseline")
+
+    def test_participant_session_column_conflicts_when_sessions_detected(self):
+        self.subject("sub-01_ses-01")
+        (self.bids / "participants.tsv").write_text("participant_id\tsession\nsub-01\tbaseline\n")
+        with self.assertRaisesRegex(ValueError, "conflicts with the output session"):
+            self.run_group()
 
     def test_cli_reports_errors(self):
         self.assertEqual(volumix_group.main([str(self.bids), str(self.output), "group",

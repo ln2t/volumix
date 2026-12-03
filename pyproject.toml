@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "volumix-bids"
-version = "0.2.0"
+version = "0.2.1"
 description = "Collect FreeSurfer scalar statistics into a group table"
 readme = "README.md"
 requires-python = ">=3.10"

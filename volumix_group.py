@@ -12,7 +12,7 @@ import sys
 from pathlib import Path
 from urllib.parse import quote
 
-VERSION = "0.2.0"
+VERSION = "0.2.1"
 LOG = logging.getLogger("volumix")
 LABEL = re.compile(r"^[A-Za-z0-9]+$")
 SUBJECT = re.compile(r"^sub-([A-Za-z0-9]+)(?:_ses-([A-Za-z0-9]+))?$")
@@ -20,7 +20,8 @@ SESSION = re.compile(r"^ses-([A-Za-z0-9]+)$")
 
 
 def _encoded(value: str) -> str:
-    return quote(value, safe="-+").replace("_", "%5F")
+    encoded = quote(value, safe="-+")
+    return re.sub(r"^_+|_+$|_{2,}", lambda match: "%5F" * len(match.group()), encoded)
 
 
 def _number(value: str, path: Path, context: str) -> str:
@@ -28,6 +29,8 @@ def _number(value: str, path: Path, context: str) -> str:
         numeric = float(value)
     except ValueError as exc:
         raise ValueError(f"{path}: non-numeric {context}: {value!r}") from exc
+    if math.isnan(numeric):
+        return "n/a"
     if not math.isfinite(numeric):
         raise ValueError(f"{path}: non-finite {context}: {value!r}")
     return value
@@ -51,8 +54,6 @@ def _participants(path: Path | None) -> tuple[list[str], dict[str, dict[str, str
     fields, rows = _read_tsv(path)
     if "participant_id" not in fields:
         raise ValueError(f"{path}: participant_id column is required")
-    if "session" in fields:
-        raise ValueError(f"{path}: column 'session' conflicts with the output session column")
     metadata: dict[str, dict[str, str]] = {}
     for row in rows:
         identifier = row["participant_id"].strip()
@@ -100,12 +101,30 @@ def _subject_directories(root: Path) -> list[tuple[str, str, Path]]:
     return subjects
 
 
-def _stats(path: Path) -> tuple[list[tuple[str, str, dict]], bool]:
+def _bids_has_sessions(root: Path) -> bool:
+    for subject in root.iterdir():
+        match = SUBJECT.fullmatch(subject.name)
+        if not match or match.group(2) is not None or not subject.is_dir():
+            continue
+        if any(SESSION.fullmatch(child.name) and child.is_dir() for child in subject.iterdir()):
+            return True
+    return False
+
+
+def _stats(path: Path) -> tuple[list[tuple[str, str, dict]], bool, list[dict[str, str]]]:
     """Read FreeSurfer's declared ColHeaders and Measure records."""
     headers: list[str] | None = None
     units: dict[int, str] = {}
     measures: list[tuple[str, str, dict]] = []
+    missing: list[dict[str, str]] = []
     data: list[list[str]] = []
+
+    def number(value: str, column: str, context: str) -> str:
+        result = _number(value, path, context)
+        if result == "n/a":
+            missing.append({"Column": column, "OriginalValue": value})
+        return result
+
     for line in path.read_text(encoding="utf-8").splitlines():
         stripped = line.strip()
         if not stripped:
@@ -128,7 +147,7 @@ def _stats(path: Path) -> tuple[list[tuple[str, str, dict]], bool]:
             if not name:
                 raise ValueError(f"{path}: empty Measure name")
             column = "__".join(("fs", _encoded(path.name), "measure", _encoded(name)))
-            measures.append((column, _number(value, path, name),
+            measures.append((column, number(value, column, name),
                              {"Description": description, "Units": unit,
                               "FreeSurferCategory": category, "FreeSurferMeasure": name}))
         elif not stripped.startswith("#"):
@@ -136,7 +155,7 @@ def _stats(path: Path) -> tuple[list[tuple[str, str, dict]], bool]:
     supported = bool(measures)
     if data and headers:
         if "StructName" not in headers:
-            return measures, False
+            return measures, False, missing
         supported = True
         index = headers.index("StructName")
         for row in data:
@@ -151,10 +170,10 @@ def _stats(path: Path) -> tuple[list[tuple[str, str, dict]], bool]:
                               "FreeSurferStructure": region, "FreeSurferField": field}
                 if position in units and units[position] not in {"NA", "n/a", ""}:
                     definition["Units"] = units[position]
-                measures.append((column, _number(row[position], path, field), definition))
+                measures.append((column, number(row[position], column, field), definition))
     elif data:
-        return measures, False
-    return measures, supported
+        return measures, False, missing
+    return measures, supported, missing
 
 
 def _json(path: Path, value: dict) -> None:
@@ -186,6 +205,9 @@ def run(bids_dir: Path, output_dir: Path, freesurfer_dir: Path, participants_fil
             raise ValueError(f"Invalid participant label: {value!r}")
         selected.add("sub-" + value)
     subjects = _subject_directories(freesurfer_dir)
+    has_sessions = any(session != "n/a" for _, session, _ in subjects) or _bids_has_sessions(bids_dir)
+    if has_sessions and "session" in fields:
+        raise ValueError(f"{participants_file}: column 'session' conflicts with the output session column")
     if selected:
         found = {subject for subject, _, _ in subjects}
         missing = selected - found
@@ -199,10 +221,13 @@ def run(bids_dir: Path, output_dir: Path, freesurfer_dir: Path, participants_fil
     rows: list[dict[str, str]] = []
     unsupported: list[str] = []
     sources: list[str] = []
+    missing_measurements: list[dict[str, str]] = []
     versions: dict[str, str] = {}
     missing_metadata = 0
     for participant, session, subject_dir in subjects:
-        row = {"participant_id": participant, "session": session}
+        row = {"participant_id": participant}
+        if has_sessions:
+            row["session"] = session
         if participants_file and participant not in metadata:
             missing_metadata += 1
         row.update(metadata.get(participant, {}))
@@ -217,7 +242,12 @@ def run(bids_dir: Path, output_dir: Path, freesurfer_dir: Path, participants_fil
             if not table.is_file():
                 continue
             relative = table.relative_to(freesurfer_dir).as_posix()
-            extracted, supported = _stats(table)
+            extracted, supported, missing = _stats(table)
+            if missing:
+                LOG.warning("%s: converted %d NaN measurements to n/a; see provenance", relative, len(missing))
+                missing_measurements.extend(
+                    {"SourceFile": relative, **item} for item in missing
+                )
             if not supported:
                 unsupported.append(relative)
             if extracted:
@@ -259,14 +289,14 @@ def run(bids_dir: Path, output_dir: Path, freesurfer_dir: Path, participants_fil
             raise ValueError(f"Refusing to overwrite another derivative dataset: {description_path}")
     output_dir.joinpath("group").mkdir(parents=True, exist_ok=True)
     with table_path.open("w", encoding="utf-8", newline="") as stream:
-        writer = csv.DictWriter(stream, fieldnames=["participant_id", "session", *fields, *sorted(columns)],
+        writer = csv.DictWriter(stream, fieldnames=["participant_id", *(["session"] if has_sessions else []),
+                                                    *fields, *sorted(columns)],
                                 delimiter="\t", lineterminator="\n", restval="n/a")
         writer.writeheader()
         writer.writerows(rows)
-    sidecar = {
-        "participant_id": {"Description": "BIDS participant identifier."},
-        "session": {"Description": "BIDS session identifier; n/a when no session is encoded."},
-    }
+    sidecar = {"participant_id": {"Description": "BIDS participant identifier."}}
+    if has_sessions:
+        sidecar["session"] = {"Description": "BIDS session identifier; n/a when no session is encoded."}
     for field in fields:
         sidecar[field] = dictionary.get(field, {"Description": "Copied from participants.tsv; no source definition provided."})
     sidecar.update(columns)
@@ -280,8 +310,11 @@ def run(bids_dir: Path, output_dir: Path, freesurfer_dir: Path, participants_fil
         "ParticipantsDictionary": str(participants_file.with_suffix(".json")) if participants_file and participants_file.with_suffix(".json").is_file() else None,
         "SourceFilesRelativeToFreeSurferDirectory": sources,
         "UnsupportedFilesRelativeToFreeSurferDirectory": unsupported,
-        "ColumnNaming": "Double-underscore-separated FreeSurfer file, measure type, structure and field; components are percent-encoded.",
-        "MissingValue": "n/a", "ParticipantJoin": "Left join on participant_id; participant metadata repeated per session.",
+        "NaNMeasurements": missing_measurements,
+        "ColumnNaming": "Double-underscore-separated FreeSurfer file, measure type, structure and field; single internal underscores are retained, other ambiguous characters are percent-encoded.",
+        "SessionColumn": "Included if any BIDS subject has a session directory or any FreeSurfer subject has a session; absent source sessions are n/a." if has_sessions else "Omitted because no BIDS or FreeSurfer sessions were detected.",
+        "MissingValue": "n/a; includes NaN values in FreeSurfer statistics, detailed in NaNMeasurements.",
+        "ParticipantJoin": "Left join on participant_id; participant metadata repeated per session.",
         "RowsWithoutParticipantMetadata": missing_metadata,
         "FreeSurferBuildStamps": versions,
         "VersionNote": "Build stamps are recorded when present; inspect source processing provenance for missing versions.",
